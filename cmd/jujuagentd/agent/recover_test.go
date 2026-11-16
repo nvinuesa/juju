@@ -5,6 +5,8 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/sha512"
 	"database/sql"
 	"fmt"
 	"net"
@@ -53,6 +55,8 @@ import (
 )
 
 const (
+	recoveryBlob = "archived object"
+
 	// recoveryArchivedMachine is the logical machine identity the fixture
 	// archive records. It is deliberately not the bootstrap machine: the
 	// tests read the machine-7 configuration and the machine-7 controller
@@ -403,6 +407,7 @@ func (s *recoveryMachineSuite) TestRecoverMachineReclaimsAbandonedDumpsBeforeSta
 func (s *recoveryMachineSuite) TestRecoverMachineReplaysArchivedDatabases(c *tc.C) {
 	fixture := s.provisionRecovery(c, func(setup *recoverySetup) {
 		setup.dumps = exportRecoveryDumps(c, coremodel.IAAS)
+		setup.modelBlob = recoveryBlob
 	})
 	params, err := internalrecovery.ReadParams(fixture.dataDir)
 	c.Assert(err, tc.ErrorIsNil)
@@ -413,10 +418,11 @@ func (s *recoveryMachineSuite) TestRecoverMachineReplaysArchivedDatabases(c *tc.
 	command.DqliteBindAddressResolver = func(context.Context, network.ProviderAddresses) (string, error) {
 		entries, err := os.ReadDir(stagingDir)
 		c.Assert(err, tc.ErrorIsNil)
-		c.Assert(entries, tc.HasLen, 3)
+		c.Assert(entries, tc.HasLen, 4)
 		c.Check(entries[0].Name(), tc.Equals, "controller.yaml")
 		c.Check(entries[1].Name(), tc.Equals, "model-0.yaml")
 		c.Check(entries[2].Name(), tc.Equals, "model-1.yaml")
+		c.Check(entries[3].Name(), tc.Equals, "root.tar")
 		// A second recover-state must leave the first one's dumps available
 		// for replay, even before it claims Dqlite initialisation.
 		other := NewRecoverCommand()
@@ -434,12 +440,13 @@ func (s *recoveryMachineSuite) TestRecoverMachineReplaysArchivedDatabases(c *tc.
 	completed, err := internalrecovery.HasMarker(fixture.dataDir, internalrecovery.InitialisedFile, fixture.checksum)
 	c.Assert(err, tc.ErrorIsNil)
 	c.Check(completed, tc.IsTrue)
-	c.Check(validateRecoveryEngineStart(fixture.dataDir), tc.ErrorIs, errRecoveryImportPending)
+	c.Check(validateRecoveryEngineStart(fixture.dataDir), tc.ErrorMatches, "recovery finalisation is not available in this build")
 
 	err = database.WithDqlite(c.Context(), mgr, "127.0.0.1", loggertesting.WrapCheckLog(c),
 		func(ctx context.Context, session *database.DqliteSession) error {
 			ctrl, err := session.OpenDatabase(ctx, coredatabase.ControllerNS, schema.ControllerDDL())
 			c.Assert(err, tc.ErrorIsNil)
+			checkRecoveryBlob(c, fixture.dataDir, coredatabase.ControllerNS, ctrl)
 			var controllerUUID, machine string
 			var bootstrapFlags int
 			err = ctrl.StdTxn(ctx, func(ctx context.Context, tx *sql.Tx) error {
@@ -477,6 +484,7 @@ JOIN user AS u ON u.uuid = p.user_uuid WHERE u.name = 'admin'`).Scan(&adminHash,
 
 				model, err := session.OpenDatabase(ctx, uuid, schema.ModelDDL())
 				c.Assert(err, tc.ErrorIsNil)
+				checkRecoveryBlob(c, fixture.dataDir, uuid, model)
 				var gotUUID, space string
 				err = model.StdTxn(ctx, func(ctx context.Context, tx *sql.Tx) error {
 					return tx.QueryRowContext(ctx, `
@@ -499,6 +507,38 @@ JOIN machine AS m ON m.uuid = i.machine_uuid WHERE m.name = ?`, recoveryArchived
 			return nil
 		})
 	c.Assert(err, tc.ErrorIsNil)
+}
+
+func checkRecoveryBlob(c *tc.C, dataDir, namespace string, runner coredatabase.TxnRunner) {
+	var nodeID string
+	err := runner.StdTxn(c.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, "SELECT node_id FROM object_store_placement WHERE uuid = 'blob'").Scan(&nodeID)
+	})
+	c.Assert(err, tc.ErrorIsNil)
+	c.Check(nodeID, tc.Equals, recoveryArchivedMachine)
+	hash := fmt.Sprintf("%x", sha512.Sum384([]byte(recoveryBlob)))
+	data, err := os.ReadFile(filepath.Join(dataDir, "objectstore", namespace, hash))
+	c.Assert(err, tc.ErrorIsNil)
+	c.Check(string(data), tc.Equals, recoveryBlob)
+}
+
+func (s *recoveryMachineSuite) TestCorruptObjectLeavesImportIncomplete(c *tc.C) {
+	fixture := s.provisionRecovery(c, func(setup *recoverySetup) {
+		setup.dumps = exportRecoveryDumps(c, coremodel.IAAS)
+		setup.modelBlob = strings.ToUpper(recoveryBlob)
+	})
+	command := s.newRecoverCommand(c, fixture, nil, &recoverCalls{})
+	useLoopbackDqlite(c, command)
+	err := command.Run(cmdtesting.Context(c))
+	c.Assert(err, tc.ErrorMatches, ".*SHA-384 mismatch")
+	started, err := internalrecovery.HasMarker(fixture.dataDir, internalrecovery.StartedFile, fixture.checksum)
+	c.Assert(err, tc.ErrorIsNil)
+	c.Check(started, tc.IsTrue)
+	complete, err := internalrecovery.HasMarker(fixture.dataDir, internalrecovery.InitialisedFile, fixture.checksum)
+	c.Assert(err, tc.ErrorIsNil)
+	c.Check(complete, tc.IsFalse)
+	err = command.Run(cmdtesting.Context(c))
+	c.Check(err, tc.ErrorMatches, "recovery initialisation was already started; provision a new replacement")
 }
 
 func (s *recoveryMachineSuite) TestRecoverIdentifiesInvalidWorkloadDump(c *tc.C) {
@@ -545,6 +585,9 @@ SELECT 'cloud', ?, id, '', false FROM cloud_type WHERE type = ?`, cloudName, clo
 			execRecoverySQL(c, ctrl, `
 INSERT INTO user (uuid, name, display_name, external, removed, created_by_uuid, created_at)
 VALUES ('admin-uuid', 'admin', 'Admin', false, false, 'admin-uuid', CURRENT_TIMESTAMP)`)
+			if modelType == coremodel.IAAS {
+				seedRecoveryBlob(c, ctrl)
+			}
 			for _, m := range []struct{ uuid, name string }{
 				{recoveryControllerModelUUID, "controller"},
 				{recoveryWorkloadModelUUID, "workload"},
@@ -558,6 +601,9 @@ SELECT ?, true, 'cloud', id, 0, ?, 'admin' FROM model_type WHERE type = ?`, m.uu
 INSERT INTO model (uuid, controller_uuid, name, qualifier, type, cloud, cloud_type, is_controller_model)
 VALUES (?, ?, ?, 'admin', ?, ?, ?, ?)`, m.uuid, recoveryControllerUUID, m.name, modelType,
 					cloudName, cloudType, m.uuid == recoveryControllerModelUUID)
+				if modelType == coremodel.IAAS {
+					seedRecoveryBlob(c, model)
+				}
 				execRecoverySQL(c, model, `INSERT INTO space (uuid, name) VALUES ('space', ?)`, m.name+"-space")
 				if m.uuid == recoveryControllerModelUUID {
 					execRecoverySQL(c, model, `INSERT INTO net_node (uuid) VALUES ('source-node')`)
@@ -599,6 +645,13 @@ VALUES ('unit', 'controller/0', 0, 'app', 'source-node', 'charm')`)
 	c.Assert(err, tc.ErrorIsNil)
 	c.Cleanup(func() { c.Check(staged.Close(), tc.ErrorIsNil) })
 	return staged.Entries()
+}
+
+func seedRecoveryBlob(c *tc.C, runner coredatabase.TxnRunner) {
+	execRecoverySQL(c, runner, `
+INSERT INTO object_store_metadata (uuid, sha_256, sha_384, size) VALUES ('blob', ?, ?, ?)`,
+		fmt.Sprintf("%x", sha256.Sum256([]byte(recoveryBlob))), fmt.Sprintf("%x", sha512.Sum384([]byte(recoveryBlob))), len(recoveryBlob))
+	execRecoverySQL(c, runner, "INSERT INTO object_store_placement (uuid, node_id) VALUES ('blob', 'source-node')")
 }
 
 func seedRecoveryK8sService(c *tc.C, model coredatabase.TxnRunner) {
@@ -720,6 +773,7 @@ FROM controller_node`)
 
 // recoverySetup customises the provisioned replacement before it runs.
 type recoverySetup struct {
+	modelBlob string
 	modelUUID string
 	dumps     []corebackups.DumpEntry
 
@@ -767,7 +821,7 @@ func (s *recoveryMachineSuite) provisionRecovery(
 	archivePath, checksum := writeRecoveryArchive(c, corebackups.Origin{
 		Model: recoveryControllerModelUUID, Machine: recoveryArchivedMachine, Version: stored.metadataVersion,
 		Base: "ubuntu@24.04/stable", Hostname: "myhost", Arch: "amd64",
-	}, stored.dumps)
+	}, stored.dumps, stored.modelBlob)
 
 	dataDir := c.MkDir()
 	modelUUID := stored.modelUUID
@@ -891,9 +945,23 @@ func (s *recoveryMachineSuite) writeMarker(c *tc.C, dataDir, name, checksum stri
 }
 
 // writeRecoveryArchive creates a backup with its production manifest.
-func writeRecoveryArchive(c *tc.C, origin corebackups.Origin, dumps []corebackups.DumpEntry) (string, string) {
+func writeRecoveryArchive(c *tc.C, origin corebackups.Origin, dumps []corebackups.DumpEntry, modelBlob string) (string, string) {
 	dataFile := filepath.Join(c.MkDir(), "jujud")
 	c.Assert(os.WriteFile(dataFile, []byte("agent binary"), 0o600), tc.ErrorIsNil)
+	files := []string{dataFile}
+	if modelBlob != "" {
+		for _, ns := range []string{coredatabase.ControllerNS, recoveryControllerModelUUID, recoveryWorkloadModelUUID} {
+			dir := filepath.Join(filepath.Dir(dataFile), "objectstore", ns)
+			c.Assert(os.MkdirAll(dir, 0700), tc.ErrorIsNil)
+			path := filepath.Join(dir, fmt.Sprintf("%x", sha512.Sum384([]byte(recoveryBlob))))
+			blob := recoveryBlob
+			if ns == recoveryControllerModelUUID {
+				blob = modelBlob
+			}
+			c.Assert(os.WriteFile(path, []byte(blob), 0600), tc.ErrorIsNil)
+			files = append(files, path)
+		}
+	}
 	meta := corebackups.NewMetadata(clock.WallClock.Now())
 	meta.Origin = origin
 	meta.Controller = corebackups.ControllerMetadata{
@@ -902,7 +970,7 @@ func writeRecoveryArchive(c *tc.C, origin corebackups.Origin, dumps []corebackup
 	path, err := corebackups.Create(c.Context(), meta, corebackups.CreateArgs{
 		DestinationDir: c.MkDir(),
 		Clock:          clock.WallClock,
-		FilesToBackUp:  []string{dataFile},
+		FilesToBackUp:  files,
 		DumpEntries:    dumps,
 	})
 	c.Assert(err, tc.ErrorIsNil)
@@ -1171,7 +1239,7 @@ func (s *recoveryK8sSuite) provisionK8sRecovery(c *tc.C, systemIdentity string, 
 	archivePath, checksum := writeRecoveryArchive(c, corebackups.Origin{
 		Model: recoveryControllerModelUUID, Machine: agent.BootstrapControllerId, Version: jujuversion.Current,
 		Hostname: "controller-0", Arch: "amd64",
-	}, dumps)
+	}, dumps, "")
 
 	dataDir := c.MkDir()
 	modelConfig := jujutesting.CustomModelConfig(c, jujutesting.Attrs{
