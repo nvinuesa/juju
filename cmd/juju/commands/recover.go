@@ -17,6 +17,7 @@ import (
 // recoveryProvisioner allocates a replacement using validated archive metadata.
 // The client store supplies credentials for the target cloud.
 type recoveryProvisioner func(
+	command *recoveryCommand,
 	ctx *cmd.Context,
 	store jujuclient.ClientStore,
 	archivePath string,
@@ -44,8 +45,6 @@ func (c *recoveryCommand) Info() *cmd.Info {
 	return jujucmd.Info(&cmd.Info{
 		Name: "recover", Args: "<backup-file> <assertion-file>",
 		Purpose: "Recover a controller from a backup archive.",
-		// TODO(recovery): update the limitation below when the client can
-		// finalise and register the replacement.
 		Doc: `Controller recovery uses a backup archive and its unsigned SHA-256 assertion
 to restore a controller on a replacement machine or Kubernetes namespace.
 The client must be able to resolve the cloud named in the archive. On a new
@@ -54,14 +53,10 @@ cloud with 'juju add-k8s --client', if it is not already available.
 
 The replacement verifies the uploaded archive, replays the controller and
 model databases, and updates the controller state and passwords. It verifies
-and installs the archived object store files. Controller finalisation and
-client registration are pending. The command leaves the replacement in place
-for inspection and exits with an error that identifies the instance or
-Kubernetes namespace.
-
-The recovering client's Juju SSH public keys are installed on the replacement
-machine so it can be inspected over SSH while recovery is pending. They grant
-access to the machine only, not to the controller API.`,
+and installs the archived object store files. For a machine controller, the client
+registers the controller locally and waits for its API. Kubernetes
+finalisation is pending. The command leaves the replacement pod in place for inspection
+and reports its namespace.`,
 		SeeAlso: []string{"bootstrap", "create-backup", "unregister"},
 	})
 }
@@ -92,7 +87,14 @@ func (c *recoveryCommand) Run(ctx *cmd.Context) error {
 	if err != nil {
 		return errors.Errorf("invalid recovery archive: %w", err)
 	}
-	return c.provision(ctx, c.ClientStore(), archivePath, info)
+	if info.ControllerName != "" {
+		if _, err := c.ClientStore().ControllerByName(info.ControllerName); err == nil {
+			return errors.Errorf(
+				"controller %q is already registered locally; run 'juju unregister %s' before recovering",
+				info.ControllerName, info.ControllerName)
+		}
+	}
+	return c.provision(c, ctx, c.ClientStore(), archivePath, info)
 }
 
 // readAssertion opens and parses the backup assertion file. Every open,

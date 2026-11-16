@@ -24,11 +24,7 @@ cloud with 'juju add-k8s --client', if it is not already available.
 
 The replacement verifies the uploaded archive, replays the controller and
 model databases, and updates the controller state and passwords. It verifies
-and installs the archived object store files. Controller finalisation and
-client registration are pending. The command leaves the replacement in place
-for inspection and exits with an error that identifies the instance or
-Kubernetes namespace.
-
-The recovering client's Juju SSH public keys are installed on the replacement
-machine so it can be inspected over SSH while recovery is pending. They grant
-access to the machine only, not to the controller API.
+and installs the archived object store files. For a machine controller, the client
+registers the controller locally and waits for its API. Kubernetes
+finalisation is pending. The command leaves the replacement pod in place for inspection
+and reports its namespace.
