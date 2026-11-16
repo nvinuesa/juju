@@ -22,9 +22,7 @@ The client must be able to resolve the cloud named in the archive. On a new
 workstation, add the cloud with 'juju add-cloud --client', or a Kubernetes
 cloud with 'juju add-k8s --client', if it is not already available.
 
-The replacement verifies the uploaded archive, replays the controller and
-model databases, and updates the controller state and passwords. It verifies
-and installs the archived object store files. For a machine controller, the client
-registers the controller locally and waits for its API. Kubernetes
-finalisation is pending. The command leaves the replacement pod in place for inspection
-and reports its namespace.
+Recovery supports single-node LXD and MicroK8s controllers with file-backed
+object storage. The replacement replays the archived databases, verifies
+and restores the object store, and keeps the source controller and model
+UUIDs. The client registers the controller locally and waits for its API.

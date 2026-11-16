@@ -664,7 +664,7 @@ func (a *MachineAgent) Run(ctx *cmd.Context) (err error) {
 var errRecoveryImportPending = internalerrors.New("recovery import has not completed")
 
 // validateRecoveryEngineStart selects recovery startup after import completes.
-func validateRecoveryEngineStart(dataDir string, isK8s bool) (bool, error) {
+func validateRecoveryEngineStart(dataDir string) (bool, error) {
 	isRecovery, err := agent.IsRecovery(dataDir)
 	if err != nil {
 		return false, internalerrors.Capture(err)
@@ -684,9 +684,6 @@ func validateRecoveryEngineStart(dataDir string, isK8s bool) (bool, error) {
 	if !complete {
 		return false, errRecoveryImportPending
 	}
-	if isK8s {
-		return false, internalerrors.New("recovery finalisation is not available in this build")
-	}
 	return true, nil
 }
 
@@ -703,7 +700,7 @@ func (a *MachineAgent) makeEngineCreator(
 	logRecoveryWait := new(sync.Once)
 	return func(ctx context.Context) (worker.Worker, error) {
 		agentConfig := a.CurrentConfig()
-		isRecovery, err := validateRecoveryEngineStart(agentConfig.DataDir(), a.isCaasAgent)
+		isRecovery, err := validateRecoveryEngineStart(agentConfig.DataDir())
 		if err != nil {
 			if errors.Is(err, errRecoveryImportPending) {
 				logRecoveryWait.Do(func() {

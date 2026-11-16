@@ -48,7 +48,7 @@ func (s *MachineSuite) TestStub(c *tc.C) {
 
 func (s *MachineSuite) TestValidateRecoveryEngineStart(c *tc.C) {
 	dataDir := c.MkDir()
-	isRecovery, err := validateRecoveryEngineStart(dataDir, false)
+	isRecovery, err := validateRecoveryEngineStart(dataDir)
 	c.Assert(err, tc.ErrorIsNil)
 	c.Check(isRecovery, tc.IsFalse)
 	waiting := filepath.Join(dataDir, agent.RecoveryAgentWaitingFile)
@@ -59,10 +59,10 @@ func (s *MachineSuite) TestValidateRecoveryEngineStart(c *tc.C) {
 	c.Assert(os.MkdirAll(filepath.Dir(paramsFile), 0755), tc.ErrorIsNil)
 	c.Assert(os.WriteFile(paramsFile, nil, 0600), tc.ErrorIsNil)
 	c.Assert(os.Mkdir(waiting, 0700), tc.ErrorIsNil)
-	_, err = validateRecoveryEngineStart(dataDir, false)
+	_, err = validateRecoveryEngineStart(dataDir)
 	c.Check(err, tc.ErrorMatches, "acknowledging recovery import wait: .*")
 	c.Assert(os.Remove(waiting), tc.ErrorIsNil)
-	_, err = validateRecoveryEngineStart(dataDir, false)
+	_, err = validateRecoveryEngineStart(dataDir)
 	c.Check(err, tc.ErrorIs, errRecoveryImportPending)
 }
 
@@ -80,16 +80,13 @@ func (s *MachineSuite) TestRecoveryEngineAcknowledgesCompletedImport(c *tc.C) {
 	c.Assert(err, tc.ErrorIsNil)
 	c.Assert(internalrecovery.WriteMarker(dataDir, internalrecovery.InitialisedFile, checksum), tc.ErrorIsNil)
 	c.Assert(os.WriteFile(filepath.Join(dataDir, internalrecovery.ParamsFile), data, 0600), tc.ErrorIsNil)
-	isRecovery, err := validateRecoveryEngineStart(dataDir, false)
+	isRecovery, err := validateRecoveryEngineStart(dataDir)
 	c.Assert(err, tc.ErrorIsNil)
 	c.Check(isRecovery, tc.IsTrue)
-	isRecovery, err = validateRecoveryEngineStart(dataDir, true)
-	c.Check(isRecovery, tc.IsFalse)
-	c.Check(err, tc.ErrorMatches, "recovery finalisation is not available in this build")
 	_, err = os.Stat(filepath.Join(dataDir, agent.RecoveryAgentWaitingFile))
 	c.Assert(err, tc.ErrorIsNil)
 	c.Assert(internalrecovery.WriteMarker(dataDir, internalrecovery.InitialisedFile, "different"), tc.ErrorIsNil)
-	_, err = validateRecoveryEngineStart(dataDir, false)
+	_, err = validateRecoveryEngineStart(dataDir)
 	c.Check(err, tc.ErrorMatches, "recovery marker belongs to another archive")
 }
 
@@ -113,10 +110,10 @@ func (s *MachineSuite) TestEngineCreatorWaitsForRecoveryImport(c *tc.C) {
 	fi, err := os.Stat(waiting)
 	c.Assert(err, tc.ErrorIsNil)
 	c.Check(fi.Mode(), tc.Equals, os.FileMode(0600))
-	_, err = validateRecoveryEngineStart(dataDir, false)
+	_, err = validateRecoveryEngineStart(dataDir)
 	c.Check(err, tc.ErrorIs, errRecoveryImportPending)
 	c.Assert(os.Remove(paramsFile), tc.ErrorIsNil)
-	_, err = validateRecoveryEngineStart(dataDir, false)
+	_, err = validateRecoveryEngineStart(dataDir)
 	c.Check(err, tc.ErrorIsNil)
 }
 
