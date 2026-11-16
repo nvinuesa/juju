@@ -13,6 +13,7 @@ import (
 
 	"github.com/juju/tc"
 
+	coredatabase "github.com/juju/juju/core/database"
 	coremodel "github.com/juju/juju/core/model"
 	domainexport "github.com/juju/juju/domain/export"
 	domainrecovery "github.com/juju/juju/domain/recovery"
@@ -26,6 +27,7 @@ func TestServiceSuite(t *testing.T) { tc.Run(t, &serviceSuite{}) }
 // Embedding the contract makes unexpected persistence calls fail the test.
 type recordingState struct {
 	State
+	objectPaths  []domainrecovery.ObjectMetadataPath
 	controller   *domainrecovery.ControllerDump
 	model        *domainrecovery.ModelDump
 	loadErr      error
@@ -320,4 +322,22 @@ func (s *serviceSuite) TestPatchControllerCredential(c *tc.C) {
 		map[string]string{"key": "value"})
 	c.Assert(err, tc.ErrorIsNil)
 	c.Check(st.credential, tc.DeepEquals, map[string]string{"key": "value"})
+}
+
+func (st *recordingState) GetObjectMetadataPaths(context.Context) ([]domainrecovery.ObjectMetadataPath, error) {
+	return st.objectPaths, st.loadErr
+}
+
+func (s *serviceSuite) TestObjectInventoryCoversControllerAndModels(c *tc.C) {
+	paths := []domainrecovery.ObjectMetadataPath{{Path: "charm.ash", SHA384: "hash"}}
+	st := &recordingState{objectPaths: paths}
+	svc, err := NewService(st, st.withModelState)
+	c.Assert(err, tc.ErrorIsNil)
+
+	inventories, err := svc.GetObjectInventory(c.Context(), []coremodel.UUID{modelUUID})
+	c.Assert(err, tc.ErrorIsNil)
+	c.Assert(inventories, tc.HasLen, 2)
+	c.Check(inventories[0].Namespace, tc.Equals, coredatabase.ControllerNS)
+	c.Check(inventories[1].Namespace, tc.Equals, modelUUID.String())
+	c.Check(inventories[1].Paths, tc.DeepEquals, paths)
 }
