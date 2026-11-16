@@ -39,6 +39,7 @@ import (
 	"github.com/juju/juju/domain/schema"
 	"github.com/juju/juju/environs"
 	"github.com/juju/juju/environs/config"
+	"github.com/juju/juju/internal/auth"
 	"github.com/juju/juju/internal/cloudconfig"
 	"github.com/juju/juju/internal/cloudconfig/instancecfg"
 	"github.com/juju/juju/internal/database"
@@ -78,9 +79,8 @@ func TestRecoveryMachineSuite(t *testing.T) {
 }
 
 // TestRecoverMachineInitialisesReplacement checks the success path of a
-// machine replacement with populated parameters: the archived identity
-// and password are kept, and Dqlite initialisation runs for the archived
-// logical machine.
+// machine replacement. It preserves the archived identity and rotates the
+// local agent password after initialisation.
 func (s *recoveryMachineSuite) TestRecoverMachineInitialisesReplacement(c *tc.C) {
 	fixture := s.provisionRecovery(c, nil)
 	calls := &recoverCalls{}
@@ -89,9 +89,7 @@ func (s *recoveryMachineSuite) TestRecoverMachineInitialisesReplacement(c *tc.C)
 	err := command.Run(cmdtesting.Context(c))
 	c.Assert(err, tc.ErrorIsNil)
 
-	// The identity and password provisioned from the archive are kept:
-	// recovery never regenerates controller material or rotates the
-	// password, so surviving agents keep trusting the replacement.
+	// The replacement keeps the archived controller identity.
 	identity, err := os.ReadFile(fixture.agentConfig.SystemIdentityPath())
 	c.Assert(err, tc.ErrorIsNil)
 	c.Check(string(identity), tc.Equals, "provided-system-identity")
@@ -104,7 +102,8 @@ func (s *recoveryMachineSuite) TestRecoverMachineInitialisesReplacement(c *tc.C)
 	c.Check(info.SystemIdentity, tc.Equals, "provided-system-identity")
 	apiInfo, ok := stored.APIInfo()
 	c.Assert(ok, tc.IsTrue)
-	c.Check(apiInfo.Password, tc.Equals, "agent-before")
+	c.Check(apiInfo.Password, tc.Not(tc.Equals), "agent-before")
+	c.Check(apiInfo.Password, tc.Not(tc.Equals), "")
 
 	// Dqlite initialisation runs for the archived machine with the
 	// resolved bind address.
@@ -207,6 +206,26 @@ func (s *recoveryMachineSuite) TestCancellationAfterReplayWritesCompletionMarker
 	initialised, err := internalrecovery.HasMarker(fixture.dataDir, internalrecovery.InitialisedFile, fixture.checksum)
 	c.Assert(err, tc.ErrorIsNil)
 	c.Check(initialised, tc.IsTrue)
+}
+
+func (s *recoveryMachineSuite) TestPasswordWriteFailureLeavesImportIncomplete(c *tc.C) {
+	fixture := s.provisionRecovery(c, nil)
+	command := s.newRecoverCommand(c, fixture, nil, &recoverCalls{})
+	command.RecoverDqlite = func(
+		context.Context, database.BootstrapNodeManager, string, string, corelogger.Logger, database.ReplayFunc,
+	) error {
+		// Make the agent config unwritable after it has been read.
+		path := agent.ConfigPath(fixture.dataDir, names.NewMachineTag(recoveryArchivedMachine))
+		c.Assert(os.Remove(path), tc.ErrorIsNil)
+		return os.Mkdir(path, 0o700)
+	}
+	err := command.Run(cmdtesting.Context(c))
+	c.Check(err, tc.ErrorMatches, "cannot write agent config: .*")
+	complete, err := internalrecovery.HasMarker(fixture.dataDir, internalrecovery.InitialisedFile, fixture.checksum)
+	c.Assert(err, tc.ErrorIsNil)
+	c.Check(complete, tc.IsFalse)
+	err = command.Run(cmdtesting.Context(c))
+	c.Check(err, tc.ErrorMatches, "recovery initialisation was already started; provision a new replacement")
 }
 
 func (s *recoveryMachineSuite) TestStagingCleanupFailureRefusesReplay(c *tc.C) {
@@ -433,6 +452,18 @@ FROM controller, controller_node`, flags.BootstrapFlag).Scan(&controllerUUID, &m
 			c.Check(machine, tc.Equals, recoveryArchivedMachine)
 			c.Check(bootstrapFlags, tc.Equals, 0)
 
+			var adminHash string
+			var adminSalt []byte
+			err = ctrl.StdTxn(ctx, func(ctx context.Context, tx *sql.Tx) error {
+				return tx.QueryRowContext(ctx, `
+SELECT p.password_hash, p.password_salt FROM user_password AS p
+JOIN user AS u ON u.uuid = p.user_uuid WHERE u.name = 'admin'`).Scan(&adminHash, &adminSalt)
+			})
+			c.Assert(err, tc.ErrorIsNil)
+			expectedHash, err := auth.HashPassword(auth.NewPassword(fixture.agentConfig.OldPassword()), adminSalt)
+			c.Assert(err, tc.ErrorIsNil)
+			c.Check(adminHash, tc.Equals, expectedHash)
+
 			for uuid, name := range map[string]string{
 				recoveryControllerModelUUID: "controller",
 				recoveryWorkloadModelUUID:   "workload",
@@ -454,6 +485,16 @@ SELECT model.uuid, space.name FROM model, space WHERE space.uuid = 'space'`).Sca
 				c.Assert(err, tc.ErrorIsNil)
 				c.Check(gotUUID, tc.Equals, uuid)
 				c.Check(space, tc.Equals, name+"-space")
+				if uuid == recoveryControllerModelUUID {
+					var instanceID string
+					err = model.StdTxn(ctx, func(ctx context.Context, tx *sql.Tx) error {
+						return tx.QueryRowContext(ctx, `
+SELECT i.instance_id FROM machine_cloud_instance AS i
+JOIN machine AS m ON m.uuid = i.machine_uuid WHERE m.name = ?`, recoveryArchivedMachine).Scan(&instanceID)
+					})
+					c.Assert(err, tc.ErrorIsNil)
+					c.Check(instanceID, tc.Equals, string(params.Node.BootstrapMachineInstanceId))
+				}
 			}
 			return nil
 		})
@@ -501,6 +542,9 @@ VALUES (?, ?, ?, 'source-ca-cert', 'source-ca-key', 'source-system-identity')`,
 			execRecoverySQL(c, ctrl, `
 INSERT INTO cloud (uuid, name, cloud_type_id, endpoint, skip_tls_verify)
 SELECT 'cloud', ?, id, '', false FROM cloud_type WHERE type = ?`, cloudName, cloudType)
+			execRecoverySQL(c, ctrl, `
+INSERT INTO user (uuid, name, display_name, external, removed, created_by_uuid, created_at)
+VALUES ('admin-uuid', 'admin', 'Admin', false, false, 'admin-uuid', CURRENT_TIMESTAMP)`)
 			for _, m := range []struct{ uuid, name string }{
 				{recoveryControllerModelUUID, "controller"},
 				{recoveryWorkloadModelUUID, "workload"},
@@ -515,6 +559,23 @@ INSERT INTO model (uuid, controller_uuid, name, qualifier, type, cloud, cloud_ty
 VALUES (?, ?, ?, 'admin', ?, ?, ?, ?)`, m.uuid, recoveryControllerUUID, m.name, modelType,
 					cloudName, cloudType, m.uuid == recoveryControllerModelUUID)
 				execRecoverySQL(c, model, `INSERT INTO space (uuid, name) VALUES ('space', ?)`, m.name+"-space")
+				if m.uuid == recoveryControllerModelUUID {
+					execRecoverySQL(c, model, `INSERT INTO net_node (uuid) VALUES ('source-node')`)
+					if modelType == coremodel.IAAS {
+						execRecoverySQL(c, model, `
+INSERT INTO machine (uuid, name, net_node_uuid, life_id) VALUES ('source-machine', ?, 'source-node', 0)`, recoveryArchivedMachine)
+						execRecoverySQL(c, model, `
+INSERT INTO machine_cloud_instance (machine_uuid, life_id, instance_id) VALUES ('source-machine', 0, 'old-instance')`)
+					} else {
+						execRecoverySQL(c, model, `INSERT INTO charm (uuid, reference_name) VALUES ('charm', 'controller')`)
+						execRecoverySQL(c, model, `
+INSERT INTO application (uuid, name, life_id, charm_uuid, space_uuid) VALUES ('app', 'controller', 0, 'charm', 'space')`)
+						execRecoverySQL(c, model, `INSERT INTO application_controller (application_uuid) VALUES ('app')`)
+						execRecoverySQL(c, model, `
+INSERT INTO unit (uuid, name, life_id, application_uuid, net_node_uuid, charm_uuid)
+VALUES ('unit', 'controller/0', 0, 'app', 'source-node', 'charm')`)
+					}
+				}
 				if modelType == coremodel.CAAS && m.uuid == recoveryWorkloadModelUUID {
 					seedRecoveryK8sService(c, model)
 				}
@@ -715,10 +776,11 @@ func (s *recoveryMachineSuite) provisionRecovery(
 		"agent-version": jujuversion.Current.String(),
 	})
 	node := instancecfg.StateInitializationParams{
-		RecoveryMode:          true,
-		AgentVersion:          jujuversion.Current,
-		ControllerConfig:      jujutesting.FakeControllerConfig(),
-		ControllerModelConfig: modelConfig,
+		RecoveryMode:               true,
+		BootstrapMachineInstanceId: "replacement-instance",
+		AgentVersion:               jujuversion.Current,
+		ControllerConfig:           jujutesting.FakeControllerConfig(),
+		ControllerModelConfig:      modelConfig,
 		ControllerCloud: cloud.Cloud{
 			Name: "test-cloud", Type: "dummy", AuthTypes: cloud.AuthTypes{cloud.EmptyAuthType},
 		},
@@ -755,7 +817,7 @@ func (s *recoveryMachineSuite) provisionRecovery(
 		CAPrivateKey: jujutesting.CAKey, APIPort: 17070, SystemIdentity: "provided-system-identity",
 	})
 	c.Assert(err, tc.ErrorIsNil)
-	// The archived password the surviving agents still trust.
+	// Seed the local agent password so rotation is observable.
 	cfg.SetPassword("agent-before")
 	c.Assert(cfg.Write(), tc.ErrorIsNil)
 	return recoveryFixture{
@@ -945,7 +1007,7 @@ func (s *recoveryK8sSuite) TestRecoverK8sInitialisesReplacement(c *tc.C) {
 		c.Check(calls.machineName, tc.Equals, agent.BootstrapControllerId)
 
 		// ensureConfigFilesForK8s created controller-0/agent.conf from the
-		// seeded template, preserving the archived identity and password.
+		// seeded template. Recovery rotates the password and keeps the identity.
 		tag := names.NewControllerAgentTag(agent.BootstrapControllerId)
 		stored, err := agent.ReadConfig(agent.ConfigPath(fixture.dataDir, tag))
 		c.Assert(err, tc.ErrorIsNil)
@@ -954,7 +1016,8 @@ func (s *recoveryK8sSuite) TestRecoverK8sInitialisesReplacement(c *tc.C) {
 		c.Check(info.SystemIdentity, tc.Equals, tcIdentity.systemIdentity)
 		apiInfo, ok := stored.APIInfo()
 		c.Assert(ok, tc.IsTrue)
-		c.Check(apiInfo.Password, tc.Equals, "agent-before")
+		c.Check(apiInfo.Password, tc.Not(tc.Equals), "agent-before")
+		c.Check(apiInfo.Password, tc.Not(tc.Equals), "")
 
 		if tcIdentity.systemIdentity != "" {
 			identity, err := os.ReadFile(stored.SystemIdentityPath())

@@ -29,6 +29,7 @@ import (
 	environscloudspec "github.com/juju/juju/environs/cloudspec"
 	"github.com/juju/juju/internal/database"
 	"github.com/juju/juju/internal/errors"
+	"github.com/juju/juju/internal/password"
 	internalrecovery "github.com/juju/juju/internal/recovery"
 )
 
@@ -153,12 +154,12 @@ func (c *RecoverCommand) initialiseRecoveryDatabase(ctx *cmd.Context, params int
 	if err := c.replayRecoveryArchive(stdCtx, params, stagingDir); err != nil {
 		return errors.Capture(err)
 	}
-	// All dumps have committed and their staged copies are gone. Record
-	// completion even if cancellation has since arrived.
+	// Reconciliation, the local password write and staging cleanup succeeded.
+	// Record completion even if cancellation has since arrived.
 	if err := internalrecovery.WriteMarker(c.DataDir(), internalrecovery.InitialisedFile, params.SHA256); err != nil {
 		return errors.Capture(err)
 	}
-	logger.Infof(stdCtx, "replayed archived controller and model databases")
+	logger.Infof(stdCtx, "replayed archived databases and reconciled controller state")
 	return nil
 }
 
@@ -234,9 +235,22 @@ func (c *RecoverCommand) replayRecoveryArchive(
 		return errors.Capture(err)
 	}
 
-	return errors.Capture(agentrecovery.Initialise(
-		ctx, c.CurrentConfig(), contents, params.MachineName, bindAddress, c.RecoverDqlite, logger,
-	))
+	if err := agentrecovery.Initialise(
+		ctx, c.CurrentConfig(), contents, params, addresses, bindAddress, c.RecoverDqlite, logger,
+	); err != nil {
+		return errors.Capture(err)
+	}
+	newPassword, err := password.RandomPassword()
+	if err != nil {
+		return errors.Capture(err)
+	}
+	if err := c.ChangeConfig(func(agentConfig agent.ConfigSetter) error {
+		agentConfig.SetPassword(newPassword)
+		return nil
+	}); err != nil {
+		return errors.Errorf("cannot write agent config: %w", err)
+	}
+	return nil
 }
 
 // recoverDqlite wires the controller node service to the recovery session.
